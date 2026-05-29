@@ -439,7 +439,7 @@ EOF
 run_certbot() {
   info "Requesting Let's Encrypt certificate..."
   set +e
-  certbot certonly --webroot -w /var/www/html -d "$DOMAIN" --email "$LETSENCRYPT_EMAIL" --agree-tos --non-interactive
+  certbot certonly --webroot -w /var/www/html -d "$DOMAIN" --email "$LETSENCRYPT_EMAIL" --agree-tos --non-interactive --deploy-hook "systemctl reload nginx"
   CERTBOT_STATUS=$?
   set -e
   if [[ "$CERTBOT_STATUS" -eq 0 ]]; then
@@ -500,11 +500,25 @@ EOF
 install_cron_jobs() {
   info "Installing cron jobs..."
   systemctl enable --now cron
+  
+  # Remove legacy cron jobs from ubuntu user's crontab
+  local ubuntu_cron=""
+  if ubuntu_cron="$(crontab -u ubuntu -l 2>/dev/null)"; then
+    local new_ubuntu_cron
+    new_ubuntu_cron="$(echo "$ubuntu_cron" | grep -vE "(yt-dlp|certbot renew)" || true)"
+    if [[ -n "$new_ubuntu_cron" ]]; then
+      echo "$new_ubuntu_cron" | crontab -u ubuntu -
+    else
+      crontab -u ubuntu -r 2>/dev/null || true
+    fi
+  fi
+
+  # Install yt-dlp auto-update cron job in root's crontab (so it can restart the service)
   CRON_TMP="$(mktemp)"
-  crontab -u ubuntu -l 2>/dev/null > "$CRON_TMP" || true
-  grep -qF "$BOT_DIR/venv/bin/python3 -m pip install -U \"yt-dlp[default]\"" "$CRON_TMP" || echo "0 3 * * 0 $BOT_DIR/venv/bin/python3 -m pip install -U \"yt-dlp[default]\" >/dev/null 2>&1" >> "$CRON_TMP"
-  grep -qF "certbot renew" "$CRON_TMP" || echo "15 2 * * * /usr/bin/certbot renew --quiet && /bin/systemctl reload nginx" >> "$CRON_TMP"
-  crontab -u ubuntu "$CRON_TMP"
+  crontab -l 2>/dev/null > "$CRON_TMP" || true
+  sed -i '/yt-dlp/d' "$CRON_TMP"
+  echo "0 3 * * 0 $BOT_DIR/venv/bin/pip install -U \"yt-dlp[default]\" && systemctl restart videobot >/dev/null 2>&1" >> "$CRON_TMP"
+  crontab "$CRON_TMP"
   rm -f "$CRON_TMP"
   ok "Cron jobs installed."
 }

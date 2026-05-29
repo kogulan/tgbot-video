@@ -8,9 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import csv
-import hashlib
 import html
-import json
 import logging
 import os
 import re
@@ -28,7 +26,6 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
-import requests
 import yt_dlp
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.constants import ChatAction
@@ -42,6 +39,7 @@ from telegram.ext import (
     filters,
 )
 
+import db
 
 BASE_DIR = Path(__file__).resolve().parent
 
@@ -70,16 +68,7 @@ COOKIES_FILE = Path(os.getenv("COOKIES_FILE", str(BASE_DIR / "cookies.txt")))
 DOWNLOAD_DIR = Path(os.getenv("DOWNLOAD_DIR", str(BASE_DIR / "downloads")))
 ALLOWED_USERS_FILE = Path(os.getenv("ALLOWED_USERS_FILE", str(BASE_DIR / "allowed_users.txt")))
 ADMIN_FILE = Path(os.getenv("ADMIN_FILE", str(BASE_DIR / "admins.txt")))
-HISTORY_FILE = Path(os.getenv("HISTORY_FILE", str(BASE_DIR / "history.json")))
-RATE_FILE = Path(os.getenv("RATE_FILE", str(BASE_DIR / "rate_limit.json")))
-STATS_FILE = Path(os.getenv("STATS_FILE", str(BASE_DIR / "stats.json")))
-OVERRIDES_FILE = Path(os.getenv("OVERRIDES_FILE", str(BASE_DIR / "rate_overrides.json")))
-LANG_FILE = Path(os.getenv("LANG_FILE", str(BASE_DIR / "user_lang.json")))
-DAILY_STATS_FILE = Path(os.getenv("DAILY_STATS_FILE", str(BASE_DIR / "daily_stats.json")))
-FAVS_FILE = Path(os.getenv("FAVS_FILE", str(BASE_DIR / "favourites.json")))
-BAN_FILE = Path(os.getenv("BAN_FILE", str(BASE_DIR / "banned.json")))
 COOKIE_REMIND_FILE = Path(os.getenv("COOKIE_REMIND_FILE", str(BASE_DIR / "cookie_remind.txt")))
-IN_PROGRESS_FILE = Path(os.getenv("IN_PROGRESS_FILE", str(BASE_DIR / "in_progress.json")))
 FILE_EXPIRE_SECONDS = int(os.getenv("FILE_EXPIRE_SECONDS", "3600"))
 MAX_CONCURRENT_DOWNLOADS = int(os.getenv("MAX_CONCURRENT_DOWNLOADS", "2"))
 DISK_WARN_GB = float(os.getenv("DISK_WARN_GB", "10"))
@@ -201,26 +190,22 @@ def write_ids(path: Path, ids: set[int]) -> None:
     path.write_text("\n".join(str(i) for i in sorted(ids)) + ("\n" if ids else ""), encoding="utf-8")
 
 
-def load_json(path: Path, default: Any) -> Any:
-    if not path.exists():
-        return default
-    try:
-        return json.loads(path.read_text(encoding="utf-8"))
-    except (json.JSONDecodeError, OSError):
-        log.exception("Could not read JSON file %s", path)
-        return default
+async def read_ids_async(path: Path) -> set[int]:
+    return await asyncio.to_thread(read_ids, path)
 
 
-def save_json(path: Path, data: Any) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-    tmp.replace(path)
+async def write_ids_async(path: Path, ids: set[int]) -> None:
+    await asyncio.to_thread(write_ids, path, ids)
+
+
+# User language in-memory cache to keep t() synchronous and avoid excessive SQL queries
+user_languages_cache: dict[int, str] = {}
 
 
 def user_lang(user_id: int) -> str:
-    langs = load_json(LANG_FILE, {})
-    return langs.get(str(user_id), "en")
+    if user_id not in user_languages_cache:
+        user_languages_cache[user_id] = db.get_user_lang_sync(user_id)
+    return user_languages_cache[user_id]
 
 
 def t(user_id: int, key: str, **kwargs: Any) -> str:
@@ -249,17 +234,40 @@ def public_url(path: Path) -> str:
     return f"https://{DOMAIN}/videos/{quote(path.name)}"
 
 
-def is_admin(user_id: int) -> bool:
-    return user_id in read_ids(ADMIN_FILE)
+# Cache configurations for Admins and Allowed Users to prevent disk blocking
+_admins_cache: set[int] = set()
+_admins_last_read = 0.0
+
+async def get_admins() -> set[int]:
+    global _admins_last_read, _admins_cache
+    now_time = time.time()
+    if now_time - _admins_last_read > 10.0:
+        _admins_cache = await read_ids_async(ADMIN_FILE)
+        _admins_last_read = now_time
+    return _admins_cache
+
+async def is_admin(user_id: int) -> bool:
+    return user_id in await get_admins()
 
 
-def is_banned(user_id: int) -> bool:
-    return str(user_id) in set(load_json(BAN_FILE, []))
+_allowed_users_cache: set[int] = set()
+_allowed_users_last_read = 0.0
+
+async def get_allowed_users() -> set[int]:
+    global _allowed_users_last_read, _allowed_users_cache
+    now_time = time.time()
+    if now_time - _allowed_users_last_read > 10.0:
+        _allowed_users_cache = await read_ids_async(ALLOWED_USERS_FILE)
+        _allowed_users_last_read = now_time
+    return _allowed_users_cache
+
+async def is_allowed(user_id: int) -> bool:
+    allowed = await get_allowed_users()
+    return user_id in allowed or await is_admin(user_id)
 
 
-def is_allowed(user_id: int) -> bool:
-    allowed = read_ids(ALLOWED_USERS_FILE)
-    return user_id in allowed or is_admin(user_id)
+async def is_banned(user_id: int) -> bool:
+    return await db.is_banned(user_id)
 
 
 async def gate(update: Update) -> bool:
@@ -267,9 +275,9 @@ async def gate(update: Update) -> bool:
     msg = update.effective_message
     if not user or not msg:
         return False
-    if is_banned(user.id):
+    if await is_banned(user.id):
         return False
-    if not is_allowed(user.id):
+    if not await is_allowed(user.id):
         await msg.reply_text(t(user.id, "not_authorized"))
         return False
     return True
@@ -278,88 +286,22 @@ async def gate(update: Update) -> bool:
 def admin_only(func):
     async def wrapper(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         user = update.effective_user
-        if not user or not is_admin(user.id):
+        if not user or not await is_admin(user.id):
             return
         await func(update, context)
 
     return wrapper
 
 
-def check_rate(user_id: int) -> tuple[bool, int]:
-    if is_admin(user_id):
-        return True, 0
-    overrides = load_json(OVERRIDES_FILE, {})
-    limit = int(overrides.get(str(user_id), RATE_LIMIT_COUNT))
-    if limit == 0:
-        return True, 0
-    data = load_json(RATE_FILE, {})
-    cutoff = now() - timedelta(hours=RATE_LIMIT_WINDOW_HOURS)
-    stamps = []
-    for value in data.get(str(user_id), []):
-        try:
-            stamp = datetime.fromisoformat(value)
-            if stamp > cutoff:
-                stamps.append(stamp)
-        except ValueError:
-            continue
-    data[str(user_id)] = [s.isoformat() for s in stamps]
-    save_json(RATE_FILE, data)
-    if len(stamps) < limit:
-        return True, 0
-    wait = int((stamps[0] + timedelta(hours=RATE_LIMIT_WINDOW_HOURS) - now()).total_seconds() // 60) + 1
-    return False, max(wait, 1)
+async def check_rate(user_id: int) -> tuple[bool, int]:
+    admin = await is_admin(user_id)
+    return await db.check_rate(user_id, RATE_LIMIT_WINDOW_HOURS, RATE_LIMIT_COUNT, admin)
 
 
-def consume_rate(user_id: int) -> None:
-    if is_admin(user_id):
-        return
-    overrides = load_json(OVERRIDES_FILE, {})
-    if int(overrides.get(str(user_id), RATE_LIMIT_COUNT)) == 0:
-        return
-    data = load_json(RATE_FILE, {})
-    data.setdefault(str(user_id), []).append(now().isoformat())
-    save_json(RATE_FILE, data)
+async def consume_rate(user_id: int) -> None:
+    admin = await is_admin(user_id)
+    await db.consume_rate(user_id, admin)
 
-
-def add_history(user_id: int, url: str, title: str) -> None:
-    data = load_json(HISTORY_FILE, {})
-    rows = data.setdefault(str(user_id), [])
-    rows.insert(0, {"url": url, "title": title, "at": now().isoformat()})
-    data[str(user_id)] = rows[:5]
-    save_json(HISTORY_FILE, data)
-
-
-def add_stats(user_id: int, bytes_sent: int) -> None:
-    stats = load_json(STATS_FILE, {})
-    row = stats.setdefault(str(user_id), {"downloads": 0, "bytes": 0, "fails": 0})
-    row["downloads"] = int(row.get("downloads", 0)) + 1
-    row["bytes"] = int(row.get("bytes", 0)) + bytes_sent
-    save_json(STATS_FILE, stats)
-
-    daily = load_json(DAILY_STATS_FILE, {})
-    day = now().date().isoformat()
-    drow = daily.setdefault(day, {"downloads": 0, "bytes": 0, "users": []})
-    drow["downloads"] = int(drow.get("downloads", 0)) + 1
-    drow["bytes"] = int(drow.get("bytes", 0)) + bytes_sent
-    users = set(str(u) for u in drow.get("users", []))
-    users.add(str(user_id))
-    drow["users"] = sorted(users)
-    save_json(DAILY_STATS_FILE, daily)
-
-
-def add_fail(user_id: int) -> int:
-    stats = load_json(STATS_FILE, {})
-    row = stats.setdefault(str(user_id), {"downloads": 0, "bytes": 0, "fails": 0})
-    row["fails"] = int(row.get("fails", 0)) + 1
-    save_json(STATS_FILE, stats)
-    return int(row["fails"])
-
-
-def clear_fails(user_id: int) -> None:
-    stats = load_json(STATS_FILE, {})
-    row = stats.setdefault(str(user_id), {"downloads": 0, "bytes": 0, "fails": 0})
-    row["fails"] = 0
-    save_json(STATS_FILE, stats)
 
 
 @dataclass
@@ -747,7 +689,7 @@ def download_sync(session: Session, context: ContextTypes.DEFAULT_TYPE, loop: as
 async def download_worker(session: Session, context: ContextTypes.DEFAULT_TYPE) -> None:
     await semaphore.acquire()
     active_downloads[session.user_id] = session
-    consume_rate(session.user_id)
+    await consume_rate(session.user_id)
     try:
         await context.bot.send_chat_action(session.chat_id, ChatAction.UPLOAD_VIDEO)
         await context.bot.send_message(session.chat_id, t(session.user_id, "downloading"))
@@ -756,9 +698,9 @@ async def download_worker(session: Session, context: ContextTypes.DEFAULT_TYPE) 
             await context.bot.send_message(session.chat_id, t(session.user_id, "cancelled"))
             return
         size = path.stat().st_size
-        add_history(session.user_id, session.url, session.title)
-        add_stats(session.user_id, size)
-        clear_fails(session.user_id)
+        await db.add_history(session.user_id, session.url, session.title)
+        await db.add_stats(session.user_id, size)
+        await db.clear_fails(session.user_id)
         waiters = in_progress_waiters.get(session.url, [(session.user_id, session.chat_id)])
         if size <= 50 * 1024 * 1024:
             for uid, chat_id in waiters:
@@ -777,7 +719,7 @@ async def download_worker(session: Session, context: ContextTypes.DEFAULT_TYPE) 
                 await context.bot.send_message(chat_id, t(uid, "link_expires", url=public_url(path)))
     except Exception:
         log.exception("download failed for user=%s url=%s", session.user_id, session.url)
-        failures = add_fail(session.user_id)
+        failures = await db.add_fail(session.user_id)
         await context.bot.send_message(session.chat_id, t(session.user_id, "dl_failed"))
         if failures >= 3:
             await notify_admins(context, f"User {session.user_id} has {failures} failed downloads in a row.")
@@ -832,7 +774,7 @@ async def status_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         return
     uid = update.effective_user.id
     total, used, free = shutil.disk_usage(DOWNLOAD_DIR)
-    ok, wait = check_rate(uid)
+    ok, wait = await check_rate(uid)
     rate = "available" if ok else f"wait {wait}m"
     uptime = int(time.time() - context.application.bot_data.get("started_at", time.time()))
     await update.effective_message.reply_text(
@@ -848,7 +790,7 @@ async def history_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     if not await gate(update):
         return
     uid = update.effective_user.id
-    rows = load_json(HISTORY_FILE, {}).get(str(uid), [])
+    rows = await db.get_history(uid)
     if not rows:
         await update.effective_message.reply_text(t(uid, "history_empty"))
         return
@@ -877,12 +819,7 @@ async def clearhistory_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -
     if not await gate(update):
         return
     uid = update.effective_user.id
-    hist = load_json(HISTORY_FILE, {})
-    hist.pop(str(uid), None)
-    save_json(HISTORY_FILE, hist)
-    rates = load_json(RATE_FILE, {})
-    rates.pop(str(uid), None)
-    save_json(RATE_FILE, rates)
+    await db.clear_history(uid)
     await update.effective_message.reply_text(t(uid, "history_cleared"))
 
 
@@ -890,22 +827,18 @@ async def fav_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not await gate(update):
         return
     uid = update.effective_user.id
-    data = load_json(FAVS_FILE, {})
-    favs = data.setdefault(str(uid), [])
+    favs = await db.get_favourites(uid)
     if context.args and context.args[0] == "add" and len(context.args) > 1:
-        if len(favs) >= 10:
+        added = await db.add_favourite(uid, context.args[1])
+        if not added:
             await update.effective_message.reply_text(t(uid, "fav_full"))
             return
-        favs.append(context.args[1])
-        data[str(uid)] = favs[-10:]
-        save_json(FAVS_FILE, data)
         await update.effective_message.reply_text(t(uid, "fav_added"))
         return
     if context.args and context.args[0] == "remove" and len(context.args) > 1 and context.args[1].isdigit():
         idx = int(context.args[1]) - 1
-        if 0 <= idx < len(favs):
-            favs.pop(idx)
-            save_json(FAVS_FILE, data)
+        removed = await db.remove_favourite(uid, idx)
+        if removed:
             await update.effective_message.reply_text(t(uid, "fav_removed", n=idx + 1))
             return
     if not favs:
@@ -917,22 +850,21 @@ async def fav_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 @admin_only
 async def stats_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    stats = load_json(STATS_FILE, {})
-    rows = sorted(stats.items(), key=lambda kv: kv[1].get("downloads", 0), reverse=True)
+    rows = await asyncio.to_thread(db.get_user_stats_rows_sync)
     lines = ["Stats:"]
-    for uid, row in rows[:30]:
-        lines.append(f"{uid}: {row.get('downloads', 0)} downloads, {row.get('bytes', 0) / 1024**2:.1f} MB")
+    for row in rows[:30]:
+        lines.append(f"{row['user_id']}: {row.get('downloads', 0)} downloads, {row.get('bytes', 0) / 1024**2:.1f} MB")
     await update.effective_message.reply_text("\n".join(lines) if len(lines) > 1 else "No stats.")
 
 
 @admin_only
 async def export_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    stats = load_json(STATS_FILE, {})
+    rows = await asyncio.to_thread(db.get_user_stats_rows_sync)
     with tempfile.NamedTemporaryFile("w", delete=False, newline="", suffix=".csv", encoding="utf-8") as tmp:
         writer = csv.writer(tmp)
         writer.writerow(["user_id", "downloads", "bytes", "fails"])
-        for uid, row in stats.items():
-            writer.writerow([uid, row.get("downloads", 0), row.get("bytes", 0), row.get("fails", 0)])
+        for row in rows:
+            writer.writerow([row["user_id"], row.get("downloads", 0), row.get("bytes", 0), row.get("fails", 0)])
         name = tmp.name
     with open(name, "rb") as fh:
         await update.effective_message.reply_document(fh, filename="videobot-stats.csv")
@@ -945,7 +877,7 @@ async def logs_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not path.exists():
         await update.effective_message.reply_text("No log file.")
         return
-    lines = path.read_text(encoding="utf-8", errors="replace").splitlines()[-50:]
+    lines = await asyncio.to_thread(db.tail_file, path, 50)
     await update.effective_message.reply_text("<pre>" + html.escape("\n".join(lines)[-3900:]) + "</pre>", parse_mode="HTML")
 
 
@@ -956,7 +888,7 @@ async def broadcast_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         return
     text = " ".join(context.args)
     sent = 0
-    for uid in read_ids(ALLOWED_USERS_FILE):
+    for uid in await read_ids_async(ALLOWED_USERS_FILE):
         try:
             await context.bot.send_message(uid, text)
             sent += 1
@@ -977,10 +909,14 @@ async def edit_id_file(update: Update, context: ContextTypes.DEFAULT_TYPE, path:
     if not context.args or not context.args[0].isdigit():
         await update.effective_message.reply_text("Numeric user ID required.")
         return
-    ids = read_ids(path)
+    ids = await read_ids_async(path)
     uid = int(context.args[0])
     ids.add(uid) if add else ids.discard(uid)
-    write_ids(path, ids)
+    await write_ids_async(path, ids)
+    # Clear caches
+    global _admins_last_read, _allowed_users_last_read
+    _admins_last_read = 0.0
+    _allowed_users_last_read = 0.0
     await update.effective_message.reply_text("Saved.")
 
 
@@ -996,7 +932,8 @@ async def removeuser_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
 
 @admin_only
 async def listusers_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    await update.effective_message.reply_text("\n".join(str(i) for i in sorted(read_ids(ALLOWED_USERS_FILE))) or "No users.")
+    ids = await read_ids_async(ALLOWED_USERS_FILE)
+    await update.effective_message.reply_text("\n".join(str(i) for i in sorted(ids)) or "No users.")
 
 
 @admin_only
@@ -1004,9 +941,7 @@ async def ban_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not context.args or not context.args[0].isdigit():
         await update.effective_message.reply_text("Usage: /ban <id>")
         return
-    data = set(load_json(BAN_FILE, []))
-    data.add(context.args[0])
-    save_json(BAN_FILE, sorted(data))
+    await db.ban_user(int(context.args[0]))
     await update.effective_message.reply_text("Banned.")
 
 
@@ -1015,9 +950,7 @@ async def unban_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not context.args or not context.args[0].isdigit():
         await update.effective_message.reply_text("Usage: /unban <id>")
         return
-    data = set(load_json(BAN_FILE, []))
-    data.discard(context.args[0])
-    save_json(BAN_FILE, sorted(data))
+    await db.unban_user(int(context.args[0]))
     await update.effective_message.reply_text("Unbanned.")
 
 
@@ -1026,9 +959,7 @@ async def setlimit_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     if len(context.args) < 2 or not context.args[0].isdigit() or not context.args[1].isdigit():
         await update.effective_message.reply_text("Usage: /setlimit <id> <n>")
         return
-    data = load_json(OVERRIDES_FILE, {})
-    data[context.args[0]] = int(context.args[1])
-    save_json(OVERRIDES_FILE, data)
+    await db.set_rate_limit(int(context.args[0]), int(context.args[1]))
     await update.effective_message.reply_text("Limit saved.")
 
 
@@ -1037,14 +968,12 @@ async def resetlimit_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     if not context.args or not context.args[0].isdigit():
         await update.effective_message.reply_text("Usage: /resetlimit <id>")
         return
-    data = load_json(OVERRIDES_FILE, {})
-    data.pop(context.args[0], None)
-    save_json(OVERRIDES_FILE, data)
+    await db.reset_rate_limit(int(context.args[0]))
     await update.effective_message.reply_text("Limit reset.")
 
 
 async def notify_admins(context: ContextTypes.DEFAULT_TYPE, text: str) -> None:
-    for uid in read_ids(ADMIN_FILE):
+    for uid in await read_ids_async(ADMIN_FILE):
         try:
             await context.bot.send_message(uid, text)
         except TelegramError:
@@ -1066,11 +995,11 @@ async def disk_once(context: Any) -> None:
 
 async def daily_summary_once(context: Any) -> None:
     yesterday = (now().date() - timedelta(days=1)).isoformat()
-    row = load_json(DAILY_STATS_FILE, {}).get(yesterday, {})
+    row = await db.get_daily_summary(yesterday)
     await notify_admins(
         context,
         f"Daily summary {yesterday}: {row.get('downloads', 0)} downloads, "
-        f"{len(row.get('users', []))} active users, {row.get('bytes', 0) / 1024**2:.1f} MB.",
+        f"{row.get('users_count', 0)} active users, {row.get('bytes', 0) / 1024**2:.1f} MB.",
     )
 
 
@@ -1156,6 +1085,10 @@ def register_handlers(app: Application) -> None:
 def main() -> None:
     if not BOT_TOKEN:
         raise SystemExit("BOT_TOKEN missing. Run setup.sh or create bot.env.")
+    
+    # Initialize DB and run legacy migrations on startup
+    db.migrate_json_to_sqlite()
+    
     app = Application.builder().token(BOT_TOKEN).post_init(startup_checks).build()
     register_handlers(app)
 
