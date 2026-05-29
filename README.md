@@ -1,122 +1,109 @@
-# VideoBot Setup Guide
+# VideoBot Setup & Administration Guide
 
-This package builds a Telegram video downloader bot for Ubuntu 24.04 on Oracle Cloud Free Tier.
+This package builds a robust, high-performance Telegram video downloader bot and administration control panel optimized for Ubuntu 24.04 deployments (such as Oracle Cloud Free Tier).
 
-## Files
+---
 
-- `bot.py` - Telegram bot webhook service.
-- `db.py` - Shared SQLite database interface and auto-migration manager.
-- `dashboard.py` - password protected HTTP dashboard on `127.0.0.1:8081`.
-- `setup.sh` - interactive installer for Ubuntu 24.04.
-- `downloads/` - temporary files served as `/videos/`.
+## Key Features
 
-## Quick Install
+1. **Centralized SQLite Storage ([db.py](file:///home/ubuntu/projects/tgbot-video/db.py)):** Replaced legacy JSON-based storage with a unified SQLite database (`videobot.db`) running in WAL (Write-Ahead Logging) mode. This guarantees safe, non-blocking concurrent database access for both the bot and dashboard.
+2. **Auto-Migration:** On startup, the system automatically detects old JSON files (`stats.json`, `history.json`, etc.), parses and imports their data into SQLite tables, and archives them with `.bak` extensions.
+3. **Async Performance:** The bot ([bot.py](file:///home/ubuntu/projects/tgbot-video/bot.py)) offloads database operations to thread pools using `asyncio.to_thread` and caches settings (like user languages and admin lists) in memory to keep the event loop entirely non-blocking.
+4. **Secure & Aesthetic Control Panel ([dashboard.py](file:///home/ubuntu/projects/tgbot-video/dashboard.py)):** Redesigned the admin panel into a premium, glassmorphic dark-mode interface. It uses secure in-memory session tokens (`secrets.token_hex`) and features a real-time AJAX-polling log terminal that reads lines efficiently from the end of the file to prevent Out-Of-Memory (OOM) crashes on large logs.
+5. **Robust System Configuration ([setup.sh](file:///home/ubuntu/projects/tgbot-video/setup.sh)):** Automated installer that sets up Nginx, firewall rules, systemd services, and registers automatic Certbot deploy hooks to reload Nginx cleanly upon SSL renewals.
 
-1. Copy this folder to your OCI Ubuntu server.
-2. Make the installer executable:
+---
 
+## Repository Directory
+
+* `bot.py` - Core Telegram bot webhook service.
+* `db.py` - Shared database module (SQLite interfaces, schemas, and legacy migrations).
+* `dashboard.py` - Admin control panel running on local port `8081` (proxied by Nginx).
+* `setup.sh` - Interactive installation and migration script for Ubuntu.
+* `downloads/` - Download storage directory (files automatically expire and delete after 1 hour).
+
+---
+
+## Installation & Deployment
+
+### 1. Pre-requisites
+Point your NoIP (or custom) domain name to your Ubuntu server's public IP address. Open ports `80` and `443` in your hosting dashboard's ingress security rules.
+
+### 2. Run the Installer
+1. Clone or copy this directory to `/home/ubuntu/videobot`.
+2. Make the installer executable and run it:
    ```bash
    chmod +x setup.sh
+   sudo ./setup.sh
    ```
+3. The script will guide you interactively through configuring:
+   * Telegram Bot Token
+   * NoIP Domain Name
+   * Telegram Admin User ID (bypasses rate limits)
+   * Dashboard Admin Password
+   * Concurrency Limits & Hourly Download Limits
+   * Let's Encrypt Email Address
 
-3. Run it:
+On reruns, `setup.sh` loads existing values from `/home/ubuntu/videobot/bot.env` so you can keep them instead of retyping.
 
-   ```bash
-   sudo bash setup.sh
-   ```
+---
 
-The script asks for your Telegram bot token, NoIP domain, admin Telegram user ID, dashboard password, concurrency, rate limit, and Let's Encrypt email.
+## Administration
 
-On reruns, `setup.sh` reads existing values from `/home/ubuntu/videobot/bot.env` and asks whether to keep them before prompting for replacements. Existing admins and allowed users are read from text files, while statistics, history, favourites, bans, and rate limits are preserved in a centralized SQLite database (`videobot.db`). On first boot, the system automatically migrates legacy JSON files into SQLite and backs up the original JSONs as `.bak`. If an older `/home/ubuntu/videobot/.env` exists, setup reads it once, writes `bot.env`, and keeps a backup as `.env.bak`.
+### Cookies for Captcha & Sign-in Bypasses
+Many sites (YouTube, Instagram, Facebook) require browser cookies to download videos.
 
-## DNS and SSL
-
-Point your NoIP domain to the OCI public IP before running setup. If DNS has not propagated, certbot may fail. The setup script keeps going and prints the retry command.
-
-Manual retry:
-
-```bash
-sudo certbot certonly --webroot -w /var/www/html -d YOUR_DOMAIN --email YOUR_EMAIL --agree-tos
-sudo nginx -t
-sudo systemctl reload nginx
-```
-
-## OCI Firewall Persistence
-
-Some Ubuntu 24.04 images cannot install `iptables-persistent` beside `ufw` because of apt repository/package conflicts. The installer now applies the required port rules immediately, then tries `netfilter-persistent`. If apt refuses that package, it installs `videobot-oci-firewall.service` as a fallback so ports 80 and 443 are reopened on boot.
-
-## Cookies
-
-Some YouTube, Instagram, and Facebook downloads need browser cookies.
-
-1. Use a local browser extension such as "Get cookies.txt LOCALLY".
-2. Export cookies from `youtube.com`, `instagram.com`, and `facebook.com`.
-3. Merge them:
-
+1. Use a browser extension (such as "Get cookies.txt LOCALLY") to export Netscape format cookies from `youtube.com`, `instagram.com`, and `facebook.com`.
+2. Merge the cookies:
    ```bash
    cat youtube.txt instagram.txt facebook.txt > cookies.txt
    ```
-
-4. Upload:
-
+3. Upload to your server:
    ```bash
-   scp cookies.txt ubuntu@SERVER_IP:/home/ubuntu/videobot/cookies.txt
+   scp cookies.txt ubuntu@YOUR_SERVER_IP:/home/ubuntu/videobot/cookies.txt
    ```
-
-5. Fix ownership and permissions:
-
+4. Fix ownership and permissions:
    ```bash
    sudo chown ubuntu:ubuntu /home/ubuntu/videobot/cookies.txt
    sudo chmod 600 /home/ubuntu/videobot/cookies.txt
    ```
 
-6. Confirm YouTube formats can be listed:
-
-   ```bash
-   cd /home/ubuntu/videobot
-   sudo -u ubuntu ./venv/bin/python3 -m yt_dlp \
-     --cookies /home/ubuntu/videobot/cookies.txt \
-     --js-runtimes deno \
-     --js-runtimes node \
-     --remote-components ejs:npm \
-     --remote-components ejs:github \
-     --extractor-args "youtube:player_client=tv,web" \
-     --list-formats "https://youtu.be/VIDEO_ID"
-   ```
-
-The installer includes `nodejs` and installs `yt-dlp[default]`, and `bot.py` configures yt-dlp with Deno/Node JavaScript runtimes plus remote EJS solver components. This is required for YouTube links that trigger the `n challenge solving failed`, `Only images are available`, or `Sign in to confirm you're not a bot` errors.
-
-## Services
-
+### Managing Services
+The system registers two systemd services:
 ```bash
+# Check status
 sudo systemctl status videobot
 sudo systemctl status videobot-dashboard
+
+# View logs
 sudo journalctl -u videobot -n 100
 sudo journalctl -u videobot-dashboard -n 100
 ```
 
-## URLs
+---
 
-- Bot webhook: `https://YOUR_DOMAIN/<secret>`
-- Dashboard: `https://YOUR_DOMAIN/dashboard`
-- Health: `https://YOUR_DOMAIN/health`
-- Large files: `https://YOUR_DOMAIN/videos/FILENAME`
+## Telegram Commands Reference
 
-## Admin Notes
+### User Commands
+* `/start` - Displays the welcome message.
+* `/lang` - Sets user language preference (English/Tamil).
+* `/audio <url>` - Downloads and extracts audio from a video link.
+* `/clip <url> <start_time> <end_time>` - Downloads a specific cut segment.
+* `/playlist <url>` - Queues a playlist or channel.
+* `/search <keywords>` - Searches YouTube and displays inline selections.
+* `/fav` - Manages user favorite video URLs.
+* `/history` - Displays the user's last 5 downloads.
+* `/queue` - Displays current active downloads and queue positions.
+* `/status` - Displays system disk space, uptime, and rate limits.
+* `/cancel` - Requests cancellation of the user's active or queued download.
 
-- Only IDs in `allowed_users.txt` can use the bot.
-- Admin IDs in `admins.txt` bypass rate limits.
-- Centralized database storage uses SQLite (`videobot.db`), which runs in WAL (Write-Ahead Logging) mode to support concurrent multi-process access.
-- NoIP free domains must be confirmed manually every 30 days.
-- OCI free tier public IPs are static, so a dynamic update client is not required.
-- Large files are deleted automatically after 1 hour.
-
-## Telegram Commands
-
-Users can send a supported video URL directly, or use:
-
-`/audio`, `/clip`, `/playlist`, `/search`, `/fav`, `/history`, `/clearhistory`, `/cancel`, `/queue`, `/status`, `/lang`
-
-Admins can use:
-
-`/stats`, `/export`, `/logs`, `/broadcast`, `/clearqueue`, `/ban`, `/unban`, `/setlimit`, `/resetlimit`, `/adduser`, `/removeuser`, `/listusers`
+### Admin Commands
+* `/stats` - Displays download stats by user.
+* `/export` - Exports download statistics as a CSV file.
+* `/logs` - Displays the last 50 lines of the server log file.
+* `/broadcast <msg>` - Broadcasts a notification to all whitelisted users.
+* `/clearqueue` - Cancels all active downloads and flushes the queue.
+* `/adduser <id>` / `/removeuser <id>` - Whitelists/removes users.
+* `/listusers` - Displays all whitelisted user IDs.
+* `/ban <id>` / `/unban <id>` - Manages access blacklists.
+* `/setlimit <id> <n>` / `/resetlimit <id>` - Manages custom hourly download overrides.
