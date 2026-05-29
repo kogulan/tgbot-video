@@ -5,6 +5,7 @@ This package builds a Telegram video downloader bot for Ubuntu 24.04 on Oracle C
 ## Files
 
 - `bot.py` - Telegram bot webhook service.
+- `db.py` - Shared SQLite database interface and auto-migration manager.
 - `dashboard.py` - password protected HTTP dashboard on `127.0.0.1:8081`.
 - `setup.sh` - interactive installer for Ubuntu 24.04.
 - `downloads/` - temporary files served as `/videos/`.
@@ -26,7 +27,7 @@ This package builds a Telegram video downloader bot for Ubuntu 24.04 on Oracle C
 
 The script asks for your Telegram bot token, NoIP domain, admin Telegram user ID, dashboard password, concurrency, rate limit, and Let's Encrypt email.
 
-On reruns, `setup.sh` reads existing values from `/home/ubuntu/videobot/bot.env` and asks whether to keep them before prompting for replacements. Existing admins, allowed users, stats, history, favourites, bans, and rate limits are preserved. If an older `/home/ubuntu/videobot/.env` exists, setup reads it once, writes `bot.env`, and keeps a backup as `.env.bak`.
+On reruns, `setup.sh` reads existing values from `/home/ubuntu/videobot/bot.env` and asks whether to keep them before prompting for replacements. Existing admins and allowed users are read from text files, while statistics, history, favourites, bans, and rate limits are preserved in a centralized SQLite database (`videobot.db`). On first boot, the system automatically migrates legacy JSON files into SQLite and backs up the original JSONs as `.bak`. If an older `/home/ubuntu/videobot/.env` exists, setup reads it once, writes `bot.env`, and keeps a backup as `.env.bak`.
 
 ## DNS and SSL
 
@@ -105,6 +106,7 @@ sudo journalctl -u videobot-dashboard -n 100
 
 - Only IDs in `allowed_users.txt` can use the bot.
 - Admin IDs in `admins.txt` bypass rate limits.
+- Centralized database storage uses SQLite (`videobot.db`), which runs in WAL (Write-Ahead Logging) mode to support concurrent multi-process access.
 - NoIP free domains must be confirmed manually every 30 days.
 - OCI free tier public IPs are static, so a dynamic update client is not required.
 - Large files are deleted automatically after 1 hour.
