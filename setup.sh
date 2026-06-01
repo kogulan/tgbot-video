@@ -207,26 +207,14 @@ install_packages() {
   ok "Packages installed."
 }
 
-persist_iptables_rules() {
-  info "Saving OCI iptables rules..."
-  set +e
-  DEBIAN_FRONTEND=noninteractive apt-get install -y netfilter-persistent iptables-persistent
-  PERSIST_STATUS=$?
-  set -e
-
-  if [[ "$PERSIST_STATUS" -eq 0 ]] && command -v netfilter-persistent >/dev/null 2>&1; then
-    netfilter-persistent save
-    ok "iptables rules saved with netfilter-persistent."
-    return
-  fi
-
-  warn "iptables-persistent could not be installed on this image."
-  warn "Installing a small systemd fallback to reapply OCI port rules on boot."
+install_oci_firewall_fallback() {
+  info "Installing OCI firewall persistence service..."
   cat > /usr/local/sbin/videobot-oci-firewall.sh <<'EOF'
 #!/usr/bin/env bash
 set -e
 iptables -D INPUT -j REJECT --reject-with icmp-host-prohibited 2>/dev/null || true
 iptables -D FORWARD -j REJECT --reject-with icmp-host-prohibited 2>/dev/null || true
+iptables -C INPUT -p tcp --dport 22 -j ACCEPT 2>/dev/null || iptables -I INPUT -p tcp --dport 22 -j ACCEPT
 iptables -C INPUT -p tcp --dport 80 -j ACCEPT 2>/dev/null || iptables -I INPUT -p tcp --dport 80 -j ACCEPT
 iptables -C INPUT -p tcp --dport 443 -j ACCEPT 2>/dev/null || iptables -I INPUT -p tcp --dport 443 -j ACCEPT
 EOF
@@ -248,8 +236,9 @@ WantedBy=multi-user.target
 EOF
   systemctl daemon-reload
   systemctl enable --now videobot-oci-firewall.service
-  ok "Fallback firewall persistence service installed."
+  ok "OCI firewall persistence service installed."
 }
+
 
 configure_firewall() {
   info "Configuring UFW and OCI iptables rules..."
@@ -260,9 +249,10 @@ configure_firewall() {
 
   iptables -D INPUT -j REJECT --reject-with icmp-host-prohibited 2>/dev/null || true
   iptables -D FORWARD -j REJECT --reject-with icmp-host-prohibited 2>/dev/null || true
+  iptables -C INPUT -p tcp --dport 22 -j ACCEPT 2>/dev/null || iptables -I INPUT -p tcp --dport 22 -j ACCEPT
   iptables -C INPUT -p tcp --dport 80 -j ACCEPT 2>/dev/null || iptables -I INPUT -p tcp --dport 80 -j ACCEPT
   iptables -C INPUT -p tcp --dport 443 -j ACCEPT 2>/dev/null || iptables -I INPUT -p tcp --dport 443 -j ACCEPT
-  persist_iptables_rules
+  install_oci_firewall_fallback
   ok "Firewall configured."
 }
 
@@ -446,7 +436,8 @@ run_certbot() {
     write_nginx_https
     ok "HTTPS configured."
   else
-    warn "Certbot failed. DNS may not have propagated yet."
+    warn "Certbot failed. DNS may not have propagated yet, or public HTTP/80 is still blocked."
+    warn "If retries keep timing out, also check your OCI subnet security list/NSG allows TCP 80 and 443 from 0.0.0.0/0."
     warn "Retry later with:"
     echo "sudo certbot certonly --webroot -w /var/www/html -d $DOMAIN --email $LETSENCRYPT_EMAIL --agree-tos"
     warn "After success, rerun setup.sh or copy the HTTPS nginx block from this script."
