@@ -9,6 +9,7 @@ import json
 import os
 import shutil
 import secrets
+import time
 from datetime import UTC, datetime
 from http import HTTPStatus
 from http.cookies import SimpleCookie
@@ -43,6 +44,28 @@ LOG_FILE = BASE_DIR / "bot.log"
 
 # Cryptographically secure random sessions registry
 active_sessions: set[str] = set()
+
+# Login attempt limit: block an IP after too many failed passwords in a time window.
+LOGIN_MAX_FAILS = 5
+LOGIN_WINDOW_SECONDS = 15 * 60
+failed_logins: dict[str, list[float]] = {}
+
+
+def client_ip(handler: BaseHTTPRequestHandler) -> str:
+    # Nginx sets X-Real-IP. Without it, use the direct connection address.
+    return handler.headers.get("X-Real-IP") or handler.client_address[0]
+
+
+def login_blocked(ip: str, now_ts: float | None = None) -> bool:
+    now_ts = time.time() if now_ts is None else now_ts
+    recent = [s for s in failed_logins.get(ip, []) if now_ts - s < LOGIN_WINDOW_SECONDS]
+    failed_logins[ip] = recent
+    return len(recent) >= LOGIN_MAX_FAILS
+
+
+def record_failed_login(ip: str, now_ts: float | None = None) -> None:
+    now_ts = time.time() if now_ts is None else now_ts
+    failed_logins.setdefault(ip, []).append(now_ts)
 
 
 def pass_hash() -> str:
@@ -615,6 +638,10 @@ class Handler(BaseHTTPRequestHandler):
         if self.path != "/login":
             self.send_error(HTTPStatus.NOT_FOUND)
             return
+        ip = client_ip(self)
+        if login_blocked(ip):
+            self.send_body(HTTPStatus.TOO_MANY_REQUESTS, render_login("Too many attempts. Try again later."))
+            return
         try:
             length = int(self.headers.get("Content-Length", "0"))
             params = parse_qs(self.rfile.read(length).decode("utf-8"))
@@ -626,8 +653,10 @@ class Handler(BaseHTTPRequestHandler):
         if DASHBOARD_PASS and hashlib.sha256(password.encode("utf-8")).hexdigest() == pass_hash():
             session_id = secrets.token_hex(32)
             active_sessions.add(session_id)
+            failed_logins.pop(ip, None)
             self.redirect("/dashboard", {"Set-Cookie": f"videobot_auth={session_id}; HttpOnly; SameSite=Lax; Path=/"})
         else:
+            record_failed_login(ip)
             self.send_body(HTTPStatus.UNAUTHORIZED, render_login("Invalid password"))
 
     def log_message(self, fmt: str, *args) -> None:

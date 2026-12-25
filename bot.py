@@ -361,6 +361,18 @@ def search_sync(query: str) -> dict[str, Any]:
     return extract_info_sync(f"ytsearch5:{query}", False, {"extract_flat": True})
 
 
+url_refs: dict[str, str] = {}
+
+
+def make_ref(url: str) -> str:
+    """Store a URL on the server and return a short id for button data."""
+    if len(url_refs) >= 1000:
+        url_refs.pop(next(iter(url_refs)))
+    ref = secrets.token_urlsafe(6)
+    url_refs[ref] = url
+    return ref
+
+
 def two_column_keyboard(buttons: list[InlineKeyboardButton]) -> InlineKeyboardMarkup:
     rows = [buttons[i : i + 2] for i in range(0, len(buttons), 2)]
     return InlineKeyboardMarkup(rows)
@@ -422,9 +434,8 @@ async def lang_cb(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         return
     await q.answer()
     _, lang_code = q.data.split("|", 1)
-    data = load_json(LANG_FILE, {})
-    data[str(q.from_user.id)] = lang_code
-    save_json(LANG_FILE, data)
+    await db.set_user_lang(q.from_user.id, lang_code)
+    user_languages_cache[q.from_user.id] = lang_code
     await q.edit_message_text("Saved." if lang_code == "en" else "சேமிக்கப்பட்டது.")
 
 
@@ -451,7 +462,7 @@ async def prepare_picker(
     user_id = user_id_override or update.effective_user.id
     chat_id = chat_id_override or update.effective_chat.id
     source_message = update.effective_message
-    ok, wait = check_rate(user_id)
+    ok, wait = await check_rate(user_id)
     if not ok:
         await source_message.reply_text(t(user_id, "rate_limited", minutes=wait))
         return
@@ -542,7 +553,7 @@ async def search_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         url = entry.get("url") or entry.get("webpage_url")
         if url and not str(url).startswith("http"):
             url = f"https://www.youtube.com/watch?v={url}"
-        rows.append([InlineKeyboardButton(title, callback_data=f"s|{quote(str(url), safe='')}")])
+        rows.append([InlineKeyboardButton(title, callback_data=f"s|{make_ref(str(url))}")])
     if not rows:
         await msg.edit_text(t(update.effective_user.id, "search_no_results"))
         return
@@ -555,10 +566,12 @@ async def search_cb(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         return
     await q.answer()
     url = q.data.split("|", 1)[1]
-    from urllib.parse import unquote
-
+    real_url = url_refs.get(url)
+    if not real_url:
+        await q.message.reply_text(t(q.from_user.id, "session_expired"))
+        return
     fake = Update(update.update_id, message=q.message)
-    await prepare_picker(fake, context, unquote(url), "video", user_id_override=q.from_user.id, chat_id_override=q.message.chat_id)
+    await prepare_picker(fake, context, real_url, "video", user_id_override=q.from_user.id, chat_id_override=q.message.chat_id)
 
 
 async def picker_cb(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -619,7 +632,19 @@ async def pump_queue(context: ContextTypes.DEFAULT_TYPE) -> None:
     asyncio.create_task(download_worker(session, context))
 
 
-def progress_hook_factory(session: Session, context: ContextTypes.DEFAULT_TYPE, loop: asyncio.AbstractEventLoop):
+def progress_bar(percent: int, width: int = 10) -> str:
+    filled = max(0, min(width, percent * width // 100))
+    return "█" * filled + "░" * (width - filled)
+
+
+async def edit_progress(context: ContextTypes.DEFAULT_TYPE, chat_id: int, message_id: int, text: str) -> None:
+    try:
+        await context.bot.edit_message_text(chat_id=chat_id, message_id=message_id, text=text)
+    except TelegramError:
+        pass
+
+
+def progress_hook_factory(session: Session, context: ContextTypes.DEFAULT_TYPE, loop: asyncio.AbstractEventLoop, message_id: int):
     last_bucket = {"v": -1}
 
     def hook(d: dict[str, Any]) -> None:
@@ -635,22 +660,23 @@ def progress_hook_factory(session: Session, context: ContextTypes.DEFAULT_TYPE, 
         bucket = percent // 10 * 10
         if bucket > last_bucket["v"] and bucket > 0:
             last_bucket["v"] = bucket
+            text = f"{t(session.user_id, 'progress', percent=bucket)}\n{progress_bar(bucket)}"
             asyncio.run_coroutine_threadsafe(
-                context.bot.send_message(session.chat_id, t(session.user_id, "progress", percent=bucket)),
+                edit_progress(context, session.chat_id, message_id, text),
                 loop,
             )
 
     return hook
 
 
-def download_sync(session: Session, context: ContextTypes.DEFAULT_TYPE, loop: asyncio.AbstractEventLoop) -> Path:
+def download_sync(session: Session, context: ContextTypes.DEFAULT_TYPE, loop: asyncio.AbstractEventLoop, message_id: int) -> Path:
     prefix = f"{int(time.time())}_{safe_name(session.title)}"
     outtmpl = str(DOWNLOAD_DIR / f"{prefix}.%(ext)s")
     opts = ydl_base_opts()
     opts.update(
         {
             "outtmpl": outtmpl,
-            "progress_hooks": [progress_hook_factory(session, context, loop)],
+            "progress_hooks": [progress_hook_factory(session, context, loop, message_id)],
             "merge_output_format": "mp4",
             "noplaylist": True,
         }
@@ -692,12 +718,13 @@ async def download_worker(session: Session, context: ContextTypes.DEFAULT_TYPE) 
     await consume_rate(session.user_id)
     try:
         await context.bot.send_chat_action(session.chat_id, ChatAction.UPLOAD_VIDEO)
-        await context.bot.send_message(session.chat_id, t(session.user_id, "downloading"))
-        path = await run_blocking(download_sync, session, context, asyncio.get_running_loop())
+        status = await context.bot.send_message(session.chat_id, t(session.user_id, "downloading"))
+        path = await run_blocking(download_sync, session, context, asyncio.get_running_loop(), status.message_id)
         if session.cancel.is_set():
             await context.bot.send_message(session.chat_id, t(session.user_id, "cancelled"))
             return
         size = path.stat().st_size
+        await db.add_file(str(path), session.user_id)
         await db.add_history(session.user_id, session.url, session.title)
         await db.add_stats(session.user_id, size)
         await db.clear_fails(session.user_id)
@@ -794,7 +821,7 @@ async def history_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     if not rows:
         await update.effective_message.reply_text(t(uid, "history_empty"))
         return
-    kb = [[InlineKeyboardButton((r.get("title") or "Video")[:50], callback_data=f"h|{quote(r.get('url',''), safe='')}")] for r in rows[:5]]
+    kb = [[InlineKeyboardButton((r.get("title") or "Video")[:50], callback_data=f"h|{make_ref(r.get('url', ''))}")] for r in rows[:5]]
     await update.effective_message.reply_text("History:", reply_markup=InlineKeyboardMarkup(kb))
 
 
@@ -803,12 +830,14 @@ async def history_cb(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     if not q:
         return
     await q.answer()
-    from urllib.parse import unquote
-
+    real_url = url_refs.get(q.data.split("|", 1)[1])
+    if not real_url:
+        await q.message.reply_text(t(q.from_user.id, "session_expired"))
+        return
     await prepare_picker(
         Update(update.update_id, message=q.message),
         context,
-        unquote(q.data.split("|", 1)[1]),
+        real_url,
         "video",
         user_id_override=q.from_user.id,
         chat_id_override=q.message.chat_id,
@@ -844,7 +873,7 @@ async def fav_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not favs:
         await update.effective_message.reply_text(t(uid, "fav_empty"))
         return
-    kb = [[InlineKeyboardButton(f"{i}. {url[:45]}", callback_data=f"h|{quote(url, safe='')}")] for i, url in enumerate(favs, 1)]
+    kb = [[InlineKeyboardButton(f"{i}. {url[:45]}", callback_data=f"h|{make_ref(url)}")] for i, url in enumerate(favs, 1)]
     await update.effective_message.reply_text("Favourites:", reply_markup=InlineKeyboardMarkup(kb))
 
 
@@ -985,6 +1014,7 @@ async def cleanup_once(context: Any) -> None:
     for path in DOWNLOAD_DIR.glob("*"):
         if path.is_file() and path.stat().st_mtime < cutoff:
             path.unlink(missing_ok=True)
+    await db.prune_files((now() - timedelta(seconds=FILE_EXPIRE_SECONDS)).isoformat())
 
 
 async def disk_once(context: Any) -> None:
@@ -1050,6 +1080,52 @@ async def daily_summary_loop(app: Application) -> None:
             log.exception("daily summary failed")
 
 
+async def files_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not await gate(update):
+        return
+    uid = update.effective_user.id
+    paths = [p for p in await db.get_user_files(uid) if Path(p).exists()]
+    if not paths:
+        await update.effective_message.reply_text("You have no files on the server.")
+        return
+    kb = [
+        [InlineKeyboardButton(f"Delete {Path(p).name[:40]}", callback_data=f"d|{make_ref(p)}")]
+        for p in paths
+    ]
+    await update.effective_message.reply_text("Your files (tap to delete):", reply_markup=InlineKeyboardMarkup(kb))
+
+
+async def files_delete_cb(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    q = update.callback_query
+    if not q or not q.from_user:
+        return
+    await q.answer()
+    uid = q.from_user.id
+    path = url_refs.get(q.data.split("|", 1)[1])
+    if not path:
+        await q.edit_message_text(t(uid, "session_expired"))
+        return
+    # The database check makes sure users can only delete their own files.
+    if await db.delete_file_record(path, uid):
+        Path(path).unlink(missing_ok=True)
+        await q.edit_message_text("Deleted.")
+    else:
+        await q.edit_message_text(t(uid, "session_expired"))
+
+
+async def mystats_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not await gate(update):
+        return
+    uid = update.effective_user.id
+    s = await db.get_user_stats(uid)
+    await update.effective_message.reply_text(
+        f"Your stats:\n"
+        f"Downloads: {s['downloads']}\n"
+        f"Data sent: {s['bytes'] / 1024**2:.1f} MB\n"
+        f"Failed in a row: {s['fails']}"
+    )
+
+
 def register_handlers(app: Application) -> None:
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("audio", audio_cmd))
@@ -1059,6 +1135,8 @@ def register_handlers(app: Application) -> None:
     app.add_handler(CommandHandler("fav", fav_cmd))
     app.add_handler(CommandHandler("history", history_cmd))
     app.add_handler(CommandHandler("clearhistory", clearhistory_cmd))
+    app.add_handler(CommandHandler("files", files_cmd))
+    app.add_handler(CommandHandler("mystats", mystats_cmd))
     app.add_handler(CommandHandler("cancel", cancel_cmd))
     app.add_handler(CommandHandler("queue", queue_cmd))
     app.add_handler(CommandHandler("status", status_cmd))
@@ -1079,6 +1157,7 @@ def register_handlers(app: Application) -> None:
     app.add_handler(CallbackQueryHandler(picker_cb, pattern=r"^[qa]\|"))
     app.add_handler(CallbackQueryHandler(search_cb, pattern=r"^s\|"))
     app.add_handler(CallbackQueryHandler(history_cb, pattern=r"^h\|"))
+    app.add_handler(CallbackQueryHandler(files_delete_cb, pattern=r"^d\|"))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_url))
 
 

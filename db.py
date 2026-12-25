@@ -105,7 +105,16 @@ def init_db() -> None:
         );
         """)
 
+        conn.execute("""
+        CREATE TABLE IF NOT EXISTS files (
+            path TEXT PRIMARY KEY,
+            user_id INTEGER,
+            at TEXT
+        );
+        """)
+
         # Performance Indexes
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_files_user ON files (user_id);")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_history_user ON history (user_id);")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_favourites_user ON favourites (user_id);")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_rate_limits_user ON rate_limits (user_id);")
@@ -565,3 +574,64 @@ def tail_file(path: Path, lines_count: int = 50) -> list[str]:
     except Exception:
         return []
 
+
+
+# -------------------------------------------------------------
+# FILE OWNERSHIP, USER STATS (sync + async)
+# -------------------------------------------------------------
+
+def add_file_sync(path: str, user_id: int) -> None:
+    with get_db() as conn:
+        conn.execute(
+            "INSERT OR REPLACE INTO files (path, user_id, at) VALUES (?, ?, ?)",
+            (path, user_id, datetime.now(UTC).isoformat()),
+        )
+
+
+def get_user_files_sync(user_id: int) -> list[str]:
+    with get_db() as conn:
+        rows = conn.execute(
+            "SELECT path FROM files WHERE user_id = ? ORDER BY at DESC LIMIT 10", (user_id,)
+        ).fetchall()
+        return [r["path"] for r in rows]
+
+
+def delete_file_record_sync(path: str, user_id: int) -> bool:
+    with get_db() as conn:
+        cur = conn.execute("DELETE FROM files WHERE path = ? AND user_id = ?", (path, user_id))
+        return cur.rowcount > 0
+
+
+def prune_files_sync(cutoff_iso: str) -> None:
+    with get_db() as conn:
+        conn.execute("DELETE FROM files WHERE at <= ?", (cutoff_iso,))
+
+
+def get_user_stats_sync(user_id: int) -> dict[str, int]:
+    with get_db() as conn:
+        row = conn.execute(
+            "SELECT downloads, bytes, fails FROM user_stats WHERE user_id = ?", (user_id,)
+        ).fetchone()
+        if not row:
+            return {"downloads": 0, "bytes": 0, "fails": 0}
+        return {"downloads": row["downloads"], "bytes": row["bytes"], "fails": row["fails"]}
+
+
+async def add_file(path: str, user_id: int) -> None:
+    await asyncio.to_thread(add_file_sync, path, user_id)
+
+
+async def get_user_files(user_id: int) -> list[str]:
+    return await asyncio.to_thread(get_user_files_sync, user_id)
+
+
+async def delete_file_record(path: str, user_id: int) -> bool:
+    return await asyncio.to_thread(delete_file_record_sync, path, user_id)
+
+
+async def prune_files(cutoff_iso: str) -> None:
+    await asyncio.to_thread(prune_files_sync, cutoff_iso)
+
+
+async def get_user_stats(user_id: int) -> dict[str, int]:
+    return await asyncio.to_thread(get_user_stats_sync, user_id)
